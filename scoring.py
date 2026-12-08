@@ -18,6 +18,7 @@ from sqlalchemy.engine import URL, make_url
 
 load_dotenv(Path(__file__).with_name(".env"))
 MODEL_DIR = Path(__file__).with_name("models")
+DEMO_DB = MODEL_DIR / "demo.duckdb"
 
 ID_COL = "Transaction_ID"
 FEED_COLUMNS = [ID_COL, "Gender", "Age", "State", "City", "Account_Type", "Transaction_Date", "Transaction_Time",
@@ -33,6 +34,14 @@ RANDOM_STATE = 42
 @lru_cache
 @lru_cache
 def get_engine():
+    if not os.getenv("DATABASE_URL") and not os.getenv("PGPASSWORD") and DEMO_DB.exists():
+        engine = create_engine(f"duckdb:///{DEMO_DB.as_posix()}")
+
+        @event.listens_for(engine, "connect")
+        def demo_utc(connection, _):
+            connection.execute("SET TimeZone = 'UTC'")
+
+        return engine
     if os.getenv("DATABASE_URL"):
         url = make_url(os.getenv("DATABASE_URL")).set(drivername="postgresql+psycopg2")
     else:
@@ -335,16 +344,16 @@ def deploy(row, model_features):
             INSERT INTO fraud_detection.model
                 (model_name, algorithm, balancing, artifact, sha256, size_kb, features, threshold, warning_threshold,
                  rule_settings, metrics, passed_quality_gate, library_versions, trained_on_rows)
-            VALUES (:model_name, :algorithm, :balancing, :artifact, :sha256, :size_kb, CAST(:features AS JSONB), :threshold,
-                    :warning_threshold, CAST(:rule_settings AS JSONB), CAST(:metrics AS JSONB), :passed_quality_gate,
-                    CAST(:library_versions AS JSONB), :trained_on_rows)
+            VALUES (:model_name, :algorithm, :balancing, :artifact, :sha256, :size_kb, CAST(:features AS JSON), :threshold,
+                    :warning_threshold, CAST(:rule_settings AS JSON), CAST(:metrics AS JSON), :passed_quality_gate,
+                    CAST(:library_versions AS JSON), :trained_on_rows)
         """), model_row)
         if feature_rows:
             conn.execute(text("""
                 INSERT INTO fraud_detection.model_features
                     (model_name, feature, importance_rank, is_categorical, shap_importance, permutation_importance, effect, stats)
                 VALUES (:model_name, :feature, :importance_rank, :is_categorical, :shap_importance, :permutation_importance,
-                        :effect, CAST(:stats AS JSONB))
+                        :effect, CAST(:stats AS JSON))
             """), feature_rows)
 
 

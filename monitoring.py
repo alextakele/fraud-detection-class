@@ -13,7 +13,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sqlalchemy import text
 
-from scoring import (ID_COL, LABEL_DELAY_DAYS, MODEL_DIR, database_available, get_engine, load_model, model_card,
+from scoring import (DEMO_DB, ID_COL, LABEL_DELAY_DAYS, MODEL_DIR, database_available, get_engine, load_model, model_card,
                      prepare_features, read_sql, score, shap_values)
 
 MIN_ROWS = 200
@@ -46,7 +46,7 @@ def build_reference(path="bank_transaction.csv", max_train_rows=50000):
         conn.execute(text("DELETE FROM fraud_detection.training_reference"))
         conn.execute(text("""
             INSERT INTO fraud_detection.training_reference (role, row, score, label)
-            VALUES (:role, CAST(:row AS JSONB), :score, :label)
+            VALUES (:role, CAST(:row AS JSON), :score, :label)
         """), rows.replace({np.nan: None}).to_dict("records"))
     reference_rows.cache_clear()
     print(f"training reference: {len(train):,} train rows, {len(test):,} test rows with scores")
@@ -361,7 +361,7 @@ def save_checks(day, results):
         conn.execute(text("""
             INSERT INTO fraud_detection.check_results
                 (check_date, area, check_name, value, status, owner, message, detail, computed_at)
-            VALUES (:check_date, :area, :check_name, :value, :status, :owner, :message, CAST(:detail AS JSONB), now())
+            VALUES (:check_date, :area, :check_name, :value, :status, :owner, :message, CAST(:detail AS JSON), now())
             ON CONFLICT (check_date, check_name) DO UPDATE SET
                 area = EXCLUDED.area, value = EXCLUDED.value, owner = EXCLUDED.owner, message = EXCLUDED.message,
                 detail = EXCLUDED.detail, computed_at = now(),
@@ -674,12 +674,71 @@ def export_model(train_rows=5000, test_rows=20000):
           f"{len(sample):,} reference rows" + ("  WARNING: over 95 MB, use Git LFS" if size > 95 else ""))
 
 
+DEMO_TABLES = ["deployments", "model", "model_features", "transactions", "scores", "fraud_cases", "training_reference",
+               "job_runs", "check_results"]
+
+
+def export_demo():
+    import duckdb
+    target = DEMO_DB
+    target.unlink(missing_ok=True)
+    columns = read_sql("""SELECT table_name, column_name, data_type, column_default FROM information_schema.columns
+                          WHERE table_schema = 'fraud_detection' ORDER BY table_name, ordinal_position""")
+    keys = read_sql("""SELECT tc.table_name, tc.constraint_type, string_agg(kcu.column_name, ', ' ORDER BY kcu.ordinal_position) AS cols
+                       FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu
+                         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                       WHERE tc.table_schema = 'fraud_detection' AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+                       GROUP BY tc.table_name, tc.constraint_type, tc.constraint_name""")
+    con = duckdb.connect(str(target))
+    con.execute("CREATE SCHEMA fraud_detection")
+    for table in DEMO_TABLES:
+        cols = columns[columns["table_name"] == table]
+        data = read_sql(f"SELECT * FROM fraud_detection.{table}")
+        json_cols = cols.loc[cols["data_type"].isin(["json", "jsonb"]), "column_name"].tolist()
+        for col in json_cols:
+            data[col] = data[col].map(lambda v: None if v is None else json.dumps(v))
+        con.register("data", data)
+        con.execute(f"CREATE TEMP TABLE shape AS SELECT * FROM data LIMIT 0")
+        types = dict(con.execute("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'shape'").fetchall())
+        con.execute("DROP TABLE shape")
+        parts = []
+        for r in cols.itertuples():
+            kind = "JSON" if r.column_name in json_cols else types[r.column_name]
+            if kind == '"NULL"':
+                kind = "VARCHAR"
+            default = ""
+            if isinstance(r.column_default, str):
+                if r.column_default.startswith("nextval"):
+                    seq = f"fraud_detection.{table}_{r.column_name}_seq"
+                    start = int(data[r.column_name].max()) + 1 if len(data) else 1
+                    con.execute(f"CREATE SEQUENCE {seq} START {start}")
+                    default = f" DEFAULT nextval('{seq}')"
+                elif r.column_default.startswith("now()"):
+                    default = " DEFAULT now()"
+                elif r.column_default in ("true", "false"):
+                    default = f" DEFAULT {r.column_default}"
+                elif r.column_default.startswith("'[]'"):
+                    default = " DEFAULT '[]'"
+            parts.append(f'"{r.column_name}" {kind}{default}')
+        for k in keys[keys["table_name"] == table].itertuples():
+            parts.append(f"{k.constraint_type} ({k.cols})")
+        con.execute(f"CREATE TABLE fraud_detection.{table} ({', '.join(parts)})")
+        names = ", ".join(f'"{c}"' for c in data.columns)
+        con.execute(f"INSERT INTO fraud_detection.{table} ({names}) SELECT {names} FROM data")
+        con.unregister("data")
+        print(f"{table}: {len(data):,} rows")
+    con.close()
+    print(f"demo database written to {target} ({target.stat().st_size / 1e6:.1f} MB)")
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "run"
     if command == "reference":
         build_reference(sys.argv[2] if len(sys.argv) > 2 else "bank_transaction.csv")
     elif command == "export":
         export_model()
+    elif command == "demo":
+        export_demo()
     else:
         day = (pd.Timestamp(sys.argv[2]) if len(sys.argv) > 2
                else pd.Timestamp.now(tz="UTC").normalize().tz_localize(None) - pd.Timedelta(days=1))
